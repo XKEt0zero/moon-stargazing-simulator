@@ -1,0 +1,1327 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智慧觀星助手：月相與觀星時間模擬器</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" />
+
+  <style>
+    :root {
+      --hud-cyan: #00f0ff;
+      --hud-violet: #a855f7;
+      --hud-amber: #fbbf24;
+      --hud-emerald: #10b981;
+      --hud-rose: #fb7185;
+      --hud-bg: #030712;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'Inter', 'Noto Sans TC', sans-serif;
+      background-color: var(--hud-bg);
+      color: #e2e8f0;
+      overflow-x: hidden;
+      background-image:
+        radial-gradient(circle at 50% 0%, rgba(0, 240, 255, 0.08), transparent 55%),
+        linear-gradient(rgba(0, 240, 255, 0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 240, 255, 0.035) 1px, transparent 1px);
+      background-size: 100% 100%, 36px 36px, 36px 36px;
+    }
+
+    .font-mono-hud {
+      font-family: 'JetBrains Mono', 'Noto Sans TC', monospace;
+    }
+
+    /* JARVIS 全息 HUD 面板與四角支架 */
+    .hud-panel {
+      position: relative;
+      background: linear-gradient(155deg, rgba(7, 16, 36, 0.84) 0%, rgba(4, 9, 22, 0.92) 100%);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(0, 240, 255, 0.24);
+      box-shadow:
+        0 0 28px rgba(0, 240, 255, 0.07),
+        inset 0 0 24px rgba(0, 240, 255, 0.03);
+    }
+
+    .hud-panel::before,
+    .hud-panel::after {
+      content: '';
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      border-color: var(--hud-cyan);
+      pointer-events: none;
+      opacity: 0.85;
+    }
+
+    .hud-panel::before {
+      top: -1px;
+      left: -1px;
+      border-top: 2px solid var(--hud-cyan);
+      border-left: 2px solid var(--hud-cyan);
+    // Three.js 全息雙視角引擎（高精細程序化貼圖、自訂著色器與軌道向量）
+    let scene, camera, renderer;
+    let orbitalGroup, horizonGroup;
+    let sunMesh, sunCoronaOuter, sunCoronaInner, solarBeamLine, solarBeamCone;
+    let earthTiltPivot, earthMesh, earthCloudsMesh, earthAtmoMesh;
+    let moonMeshOrbital, moonMeshHorizon, moonGlowHorizon, starFieldHorizon, horizonDome;
+    let sunShaderUniforms = null;
+    let earthShaderUniforms = null;
+    let moonShaderUniforms = null;
+    let isDragging = false;
+    let prevPointer = { x: 0, y: 0 };
+    let camTheta = 0.65;
+    let camPhi = 1.05;
+    let camRadius = 15;
+    let camTarget = new THREE.Vector3(0, 0, 0);
+
+    // 確定性 2D/3D 雜訊與 FBM 工具（零外部圖片相依）
+    function hash2D(x, y) {
+      const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+      return s - Math.floor(s);
+    }
+
+    function valueNoise2D(x, y) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      const fx = x - ix;
+      const fy = y - iy;
+      const ux = fx * fx * (3 - 2 * fx);
+      const uy = fy * fy * (3 - 2 * fy);
+
+      const a = hash2D(ix, iy);
+      const b = hash2D(ix + 1, iy);
+      const c = hash2D(ix, iy + 1);
+      const d = hash2D(ix + 1, iy + 1);
+
+      return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+    }
+
+    function fbm2D(x, y, octaves = 5) {
+      let value = 0;
+      let amp = 0.5;
+      let freq = 1;
+      for (let i = 0; i < octaves; i++) {
+        value += amp * valueNoise2D(x * freq, y * freq);
+        freq *= 2.02;
+        amp *= 0.5;
+      }
+      return value;
+    }
+
+    // 產生地球程序化貼圖（大陸、深淺海、極冠、城市燈光與地形凹凸）
+    function createEarthTextures() {
+      const w = 1024;
+      const h = 512;
+
+      const dayCanvas = document.createElement('canvas');
+      dayCanvas.width = w;
+      dayCanvas.height = h;
+      const dayCtx = dayCanvas.getContext('2d');
+      const dayImg = dayCtx.createImageData(w, h);
+
+      const bumpCanvas = document.createElement('canvas');
+      bumpCanvas.width = w;
+      bumpCanvas.height = h;
+      const bumpCtx = bumpCanvas.getContext('2d');
+      const bumpImg = bumpCtx.createImageData(w, h);
+
+      const nightCanvas = document.createElement('canvas');
+      nightCanvas.width = w;
+      nightCanvas.height = h;
+      const nightCtx = nightCanvas.getContext('2d');
+      const nightImg = nightCtx.createImageData(w, h);
+
+      const continents = [
+        { cx: 0.23, cy: 0.34, rx: 0.11, ry: 0.15, rot: 0.25 },
+        { cx: 0.29, cy: 0.62, rx: 0.08, ry: 0.18, rot: -0.15 },
+        { cx: 0.52, cy: 0.28, rx: 0.07, ry: 0.09, rot: 0.05 },
+        { cx: 0.53, cy: 0.56, rx: 0.09, ry: 0.17, rot: 0.08 },
+        { cx: 0.72, cy: 0.35, rx: 0.17, ry: 0.15, rot: -0.1 },
+        { cx: 0.81, cy: 0.72, rx: 0.07, ry: 0.07, rot: 0.1 }
+      ];
+
+      for (let y = 0; y < h; y++) {
+        const v = y / (h - 1);
+        const lat = (v - 0.5) * Math.PI;
+        const absLatNorm = Math.abs(v - 0.5) * 2;
+
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const idx = (y * w + x) * 4;
+
+          let contBias = -0.16;
+          for (let c = 0; c < continents.length; c++) {
+            const ct = continents[c];
+            let dx = u - ct.cx;
+            if (dx > 0.5) dx -= 1;
+            if (dx < -0.5) dx += 1;
+            const dy = v - ct.cy;
+            const cosR = Math.cos(ct.rot);
+            const sinR = Math.sin(ct.rot);
+            const rxp = (dx * cosR - dy * sinR) / ct.rx;
+            const ryp = (dx * sinR + dy * cosR) / ct.ry;
+            const distSq = rxp * rxp + ryp * ryp;
+            if (distSq < 1.35) {
+              contBias += (1.35 - distSq) * 0.36;
+            }
+          }
+
+          const nLarge = fbm2D(u * 6.5 + 3.1, v * 3.5 + 1.7, 5);
+          const nDetail = fbm2D(u * 24.0, v * 12.0, 3);
+          const elevation = contBias + (nLarge - 0.48) * 0.85 + (nDetail - 0.5) * 0.14;
+
+          let r = 10, g = 42, b = 96;
+          let bumpVal = 40;
+          let cityLight = 0;
+
+          const iceThreshold = 0.84 + (nLarge - 0.5) * 0.12;
+          if (absLatNorm > iceThreshold) {
+            r = 228; g = 242; b = 252;
+            bumpVal = 125;
+          } else if (elevation > 0.04) {
+            const hNorm = Math.min(1, (elevation - 0.04) / 0.55);
+            const moisture = fbm2D(u * 9.0 + 11.2, v * 5.0 + 4.4, 4);
+            const aridFactor = Math.max(0, 1 - Math.abs(Math.abs(lat) - 0.42) / 0.24) * (1 - moisture * 0.65);
+
+            const lushR = 34 + hNorm * 85;
+            const lushG = 112 - hNorm * 28 + moisture * 18;
+            const lushB = 54 + hNorm * 38;
+
+            const desertR = 196;
+            const desertG = 166;
+            const desertB = 112;
+
+            r = lushR * (1 - aridFactor) + desertR * aridFactor;
+            g = lushG * (1 - aridFactor) + desertG * aridFactor;
+            b = lushB * (1 - aridFactor) + desertB * aridFactor;
+
+            if (hNorm > 0.72) {
+              const snowMix = Math.min(1, (hNorm - 0.72) / 0.28);
+              r = r * (1 - snowMix) + 235 * snowMix;
+              g = g * (1 - snowMix) + 240 * snowMix;
+              b = b * (1 - snowMix) + 248 * snowMix;
+            }
+
+            bumpVal = Math.min(255, Math.round(135 + hNorm * 120));
+
+            const clusterNoise = valueNoise2D(u * 68.0, v * 34.0);
+            const temperateFactor = 1 - Math.min(1, absLatNorm / 0.72);
+            if (clusterNoise > 0.77 && hNorm < 0.55 && temperateFactor > 0.25) {
+              cityLight = Math.min(1, (clusterNoise - 0.77) * 5.5) * temperateFactor;
+            }
+          } else {
+            const shelf = Math.max(0, Math.min(1, (elevation + 0.35) / 0.39));
+            r = 8 + shelf * 24;
+            g = 32 + shelf * 92;
+            b = 88 + shelf * 112;
+            bumpVal = Math.round(25 + shelf * 25);
+          }
+
+          dayImg.data[idx] = Math.max(0, Math.min(255, Math.round(r)));
+          dayImg.data[idx + 1] = Math.max(0, Math.min(255, Math.round(g)));
+          dayImg.data[idx + 2] = Math.max(0, Math.min(255, Math.round(b)));
+          dayImg.data[idx + 3] = 255;
+
+          bumpImg.data[idx] = bumpVal;
+          bumpImg.data[idx + 1] = bumpVal;
+          bumpImg.data[idx + 2] = bumpVal;
+          bumpImg.data[idx + 3] = 255;
+
+          const glow = Math.pow(cityLight, 1.4);
+          nightImg.data[idx] = Math.min(255, Math.round(glow * 255));
+          nightImg.data[idx + 1] = Math.min(255, Math.round(glow * 204));
+          nightImg.data[idx + 2] = Math.min(255, Math.round(glow * 105));
+          nightImg.data[idx + 3] = 255;
+        }
+      }
+
+      dayCtx.putImageData(dayImg, 0, 0);
+      bumpCtx.putImageData(bumpImg, 0, 0);
+      nightCtx.putImageData(nightImg, 0, 0);
+
+      // 雲層程序化貼圖（氣旋漩渦與絲縷雲帶）
+      const cloudCanvas = document.createElement('canvas');
+      cloudCanvas.width = w;
+      cloudCanvas.height = h;
+      const cloudCtx = cloudCanvas.getContext('2d');
+      const cloudImg = cloudCtx.createImageData(w, h);
+
+      for (let y = 0; y < h; y++) {
+        const v = y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const idx = (y * w + x) * 4;
+          const warpX = fbm2D(u * 5.0 + 2.0, v * 3.0 + 7.0, 3) * 0.14;
+          const warpY = fbm2D(u * 5.0 + 8.3, v * 3.0 + 1.9, 3) * 0.14;
+          const cVal = fbm2D((u + warpX) * 8.5, (v + warpY) * 5.5, 5);
+          const alpha = Math.max(0, Math.min(1, (cVal - 0.52) * 2.7));
+
+          cloudImg.data[idx] = 244;
+          cloudImg.data[idx + 1] = 250;
+          cloudImg.data[idx + 2] = 255;
+          cloudImg.data[idx + 3] = Math.round(alpha * 215);
+        }
+      }
+      cloudCtx.putImageData(cloudImg, 0, 0);
+
+      const mapTex = new THREE.CanvasTexture(dayCanvas);
+      mapTex.wrapS = THREE.RepeatWrapping;
+      mapTex.wrapT = THREE.ClampToEdgeWrapping;
+      mapTex.needsUpdate = true;
+
+      const bumpTex = new THREE.CanvasTexture(bumpCanvas);
+      bumpTex.wrapS = THREE.RepeatWrapping;
+      bumpTex.wrapT = THREE.ClampToEdgeWrapping;
+      bumpTex.needsUpdate = true;
+
+      const nightTex = new THREE.CanvasTexture(nightCanvas);
+      nightTex.wrapS = THREE.RepeatWrapping;
+      nightTex.wrapT = THREE.ClampToEdgeWrapping;
+      nightTex.needsUpdate = true;
+
+      const cloudTex = new THREE.CanvasTexture(cloudCanvas);
+      cloudTex.wrapS = THREE.RepeatWrapping;
+      cloudTex.wrapT = THREE.ClampToEdgeWrapping;
+      cloudTex.needsUpdate = true;
+
+      return { mapTex, bumpTex, nightTex, cloudTex };
+    }
+
+    // 產生月球程序化貼圖（月海玄武岩平原、高地與多尺度撞擊坑）
+    function createMoonTextures() {
+      const w = 1024;
+      const h = 512;
+
+      const colorCanvas = document.createElement('canvas');
+      colorCanvas.width = w;
+      colorCanvas.height = h;
+      const colorCtx = colorCanvas.getContext('2d');
+      const colorImg = colorCtx.createImageData(w, h);
+
+      const heightCanvas = document.createElement('canvas');
+      heightCanvas.width = w;
+      heightCanvas.height = h;
+      const heightCtx = heightCanvas.getContext('2d');
+      const heightImg = heightCtx.createImageData(w, h);
+
+      // 預設多尺度撞擊坑中心點與半徑
+      const craters = [];
+      for (let i = 0; i < 95; i++) {
+        const cx = hash2D(i * 3.1, 1.7);
+        const cy = 0.12 + hash2D(i * 5.7, 8.3) * 0.76;
+        const rad = i < 16 ? 0.032 + hash2D(i, 4.2) * 0.045 : 0.007 + hash2D(i, 9.1) * 0.018;
+        const depth = 0.45 + hash2D(i, 2.8) * 0.55;
+        craters.push({ cx, cy, rad, depth });
+      }
+
+      for (let y = 0; y < h; y++) {
+        const v = y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const idx = (y * w + x) * 4;
+
+          const highlandNoise = fbm2D(u * 5.2 + 4.1, v * 2.8 + 6.3, 5);
+          const mariaPatch = fbm2D(u * 3.6 + 13.7, v * 2.2 + 2.4, 4);
+          const microDetail = fbm2D(u * 32.0, v * 16.0, 3);
+
+          // 深色月海區域（玄武岩平原）
+          const mariaFactor = Math.max(0, Math.min(1, (0.54 - mariaPatch) * 3.4));
+          let hVal = highlandNoise * (1 - mariaFactor * 0.58) + (microDetail - 0.5) * 0.14;
+
+          // 疊加撞擊坑碗狀凹陷與亮色坑緣
+          for (let c = 0; c < craters.length; c++) {
+            const cr = craters[c];
+            let dx = u - cr.cx;
+            if (dx > 0.5) dx -= 1;
+            if (dx < -0.5) dx += 1;
+            const dy = (v - cr.cy) * 0.55;
+            const d = Math.sqrt(dx * dx + dy * dy) / cr.rad;
+            if (d < 1.25) {
+              if (d < 0.85) {
+                const bowl = 1 - (d / 0.85) * (d / 0.85);
+                hVal -= bowl * 0.24 * cr.depth;
+              } else {
+                const rim = 1 - Math.abs(d - 0.98) / 0.27;
+                hVal += Math.max(0, rim) * 0.14 * cr.depth;
+              }
+            }
+          }
+
+          hVal = Math.max(0, Math.min(1, hVal));
+          const baseLum = 112 + hVal * 116 - mariaFactor * 46;
+          const r = Math.max(0, Math.min(255, Math.round(baseLum + 5)));
+          const g = Math.max(0, Math.min(255, Math.round(baseLum + 2)));
+          const b = Math.max(0, Math.min(255, Math.round(baseLum - 4)));
+
+          colorImg.data[idx] = r;
+          colorImg.data[idx + 1] = g;
+          colorImg.data[idx + 2] = b;
+          colorImg.data[idx + 3] = 255;
+
+          const hByte = Math.round(hVal * 255);
+          heightImg.data[idx] = hByte;
+          heightImg.data[idx + 1] = hByte;
+          heightImg.data[idx + 2] = hByte;
+          heightImg.data[idx + 3] = 255;
+        }
+      }
+
+      colorCtx.putImageData(colorImg, 0, 0);
+      heightCtx.putImageData(heightImg, 0, 0);
+
+      const mapTex = new THREE.CanvasTexture(colorCanvas);
+      mapTex.wrapS = THREE.RepeatWrapping;
+      mapTex.wrapT = THREE.ClampToEdgeWrapping;
+      mapTex.needsUpdate = true;
+
+      const bumpTex = new THREE.CanvasTexture(heightCanvas);
+      bumpTex.wrapS = THREE.RepeatWrapping;
+      bumpTex.wrapT = THREE.ClampToEdgeWrapping;
+      bumpTex.needsUpdate = true;
+
+      return { mapTex, bumpTex };
+    }
+
+    function init3DScene() {
+      const container = document.getElementById('canvas-container');
+      const width = container.clientWidth || 600;
+      const height = container.clientHeight || 420;
+
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x030712);
+
+      camera = new THREE.PerspectiveCamera(44, width / height, 0.1, 240);
+      updateCameraPosition();
+
+      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+      renderer.setSize(width, height);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      container.appendChild(renderer.domElement);
+
+      orbitalGroup = new THREE.Group();
+      horizonGroup = new THREE.Group();
+      horizonGroup.visible = false;
+      scene.add(orbitalGroup);
+      scene.add(horizonGroup);
+
+      // 深空多色星場
+      const starGeo = new THREE.BufferGeometry();
+      const starPos = [];
+      const starColors = [];
+      for (let i = 0; i < 1200; i++) {
+        const r = 45 + Math.random() * 55;
+        const t = Math.random() * Math.PI * 2;
+        const p = Math.acos(2 * Math.random() - 1);
+        starPos.push(r * Math.sin(p) * Math.cos(t), r * Math.cos(p), r * Math.sin(p) * Math.sin(t));
+        const tint = Math.random();
+        if (tint < 0.25) starColors.push(0.65, 0.92, 1.0);
+        else if (tint < 0.5) starColors.push(1.0, 0.9, 0.68);
+        else starColors.push(0.88, 0.92, 1.0);
+      }
+      starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+      starGeo.setAttribute('color', new THREE.Float32BufferAttribute(starColors, 3));
+      orbitalGroup.add(new THREE.Points(
+        starGeo,
+        new THREE.PointsMaterial({ size: 0.26, vertexColors: true, transparent: true, opacity: 0.85 })
+      ));
+
+      // 1. 太陽：自訂程序化光球著色器（米粒組織、黑子活動區、日冕層與指向地月的日照光束）
+      sunShaderUniforms = {
+        uTime: { value: 0 }
+      };
+      const sunMat = new THREE.ShaderMaterial({
+        uniforms: sunShaderUniforms,
+        vertexShader: `
+          varying vec3 vNormal;
+          varying vec3 vPos;
+          void main() {
+            vNormal = normalize(normalMatrix * normal);
+            vPos = position;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform float uTime;
+          varying vec3 vNormal;
+          varying vec3 vPos;
+
+          float hash(vec3 p) {
+            p = fract(p * 0.3183099 + 0.1);
+            p *= 17.0;
+            return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+          }
+
+          float noise(vec3 x) {
+            vec3 i = floor(x);
+            vec3 f = fract(x);
+            f = f * f * (3.0 - 2.0 * f);
+            return mix(
+              mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
+                  mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+              mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+                  mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
+              f.z
+            );
+          }
+
+          float fbm(vec3 p) {
+            float v = 0.0;
+            float a = 0.5;
+            for (int i = 0; i < 5; i++) {
+              v += a * noise(p);
+              p = p * 2.05 + vec3(0.13, -0.17, 0.21);
+              a *= 0.5;
+            }
+            return v;
+          }
+
+          void main() {
+            vec3 p = normalize(vPos) * 5.2;
+            float gran = fbm(p * 2.4 + vec3(uTime * 0.22, -uTime * 0.15, uTime * 0.18));
+            float flare = fbm(p * 1.1 - vec3(uTime * 0.1, uTime * 0.12, 0.0));
+            float spots = smoothstep(0.24, 0.34, flare);
+
+            vec3 deepOrange = vec3(0.95, 0.32, 0.04);
+            vec3 brightGold = vec3(1.0, 0.78, 0.18);
+            vec3 hotCore = vec3(1.0, 0.98, 0.82);
+
+            vec3 col = mix(deepOrange, brightGold, smoothstep(0.28, 0.72, gran));
+            col = mix(col, hotCore, smoothstep(0.68, 0.92, gran * flare * 1.35));
+            col *= mix(0.28, 1.0, spots);
+
+            float rim = pow(1.0 - max(dot(vNormal, vec3(0.0, 0.0, 1.0)), 0.0), 2.2);
+            col += vec3(1.0, 0.55, 0.1) * rim * 0.65;
+
+            gl_FragColor = vec4(col * 1.25, 1.0);
+          }
+        `
+      });
+
+      const sunPosX = -14.5;
+      sunMesh = new THREE.Mesh(new THREE.SphereGeometry(2.15, 64, 64), sunMat);
+      sunMesh.position.set(sunPosX, 0, 0);
+      orbitalGroup.add(sunMesh);
+
+      // 內層與外層日冕光暈
+      sunCoronaInner = new THREE.Mesh(
+        new THREE.SphereGeometry(2.55, 48, 48),
+        new THREE.MeshBasicMaterial({ color: 0xff9e1b, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      sunCoronaInner.position.copy(sunMesh.position);
+      orbitalGroup.add(sunCoronaInner);
+
+      sunCoronaOuter = new THREE.Mesh(
+        new THREE.SphereGeometry(3.35, 48, 48),
+        new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.09, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      sunCoronaOuter.position.copy(sunMesh.position);
+      orbitalGroup.add(sunCoronaOuter);
+
+      // 指向地球與月球的日照光束向量線與全息光錐
+      const beamPts = [new THREE.Vector3(sunPosX + 2.1, 0, 0), new THREE.Vector3(0, 0, 0)];
+      solarBeamLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(beamPts),
+        new THREE.LineBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.42 })
+      );
+      orbitalGroup.add(solarBeamLine);
+
+      const coneGeo = new THREE.CylinderGeometry(0.45, 2.2, Math.abs(sunPosX) - 2.2, 32, 1, true);
+      coneGeo.rotateZ(-Math.PI / 2);
+      solarBeamCone = new THREE.Mesh(
+        coneGeo,
+        new THREE.MeshBasicMaterial({
+          color: 0xfef08a,
+          transparent: true,
+          opacity: 0.045,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false
+        })
+      );
+      solarBeamCone.position.set((sunPosX + 2.1) * 0.5, 0, 0);
+      orbitalGroup.add(solarBeamCone);
+
+      // 2. 地球：23.5° 地軸傾角、大陸/海洋/極冠/城市燈光自訂著色器、雲層與大氣邊緣光暈
+      const earthTex = createEarthTextures();
+      earthTiltPivot = new THREE.Group();
+      earthTiltPivot.rotation.z = (23.5 * Math.PI) / 180;
+      orbitalGroup.add(earthTiltPivot);
+
+      // 地軸全息指示線
+      const axisGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, -2.1, 0),
+        new THREE.Vector3(0, 2.1, 0)
+      ]);
+      earthTiltPivot.add(new THREE.Line(
+        axisGeo,
+        new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.55 })
+      ));
+
+      earthShaderUniforms = {
+        uDayMap: { value: earthTex.mapTex },
+        uNightMap: { value: earthTex.nightTex },
+        uSunDir: { value: new THREE.Vector3(-1, 0, 0).normalize() }
+      };
+
+      const earthMat = new THREE.ShaderMaterial({
+        uniforms: earthShaderUniforms,
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vWorldNormal;
+          varying vec3 vWorldPos;
+          void main() {
+            vUv = uv;
+            vec4 worldPos = modelMatrix * vec4(position, 1.0);
+            vWorldPos = worldPos.xyz;
+            vWorldNormal = normalize(mat3(modelMatrix) * normal);
+            gl_Position = projectionMatrix * viewMatrix * worldPos;
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uDayMap;
+          uniform sampler2D uNightMap;
+          uniform vec3 uSunDir;
+          varying vec2 vUv;
+          varying vec3 vWorldNormal;
+          varying vec3 vWorldPos;
+
+          void main() {
+            vec3 N = normalize(vWorldNormal);
+            vec3 L = normalize(uSunDir);
+            vec3 V = normalize(cameraPosition - vWorldPos);
+
+            float ndotl = dot(N, L);
+            float dayMix = smoothstep(-0.14, 0.22, ndotl);
+            float nightMix = smoothstep(0.12, -0.28, ndotl);
+
+            vec3 dayCol = texture2D(uDayMap, vUv).rgb * (0.18 + max(ndotl, 0.0) * 1.15);
+            vec3 nightCol = texture2D(uNightMap, vUv).rgb * 1.65;
+
+            // 大氣瑞利/菲涅爾邊緣散射光暈
+            float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+            float sunSide = smoothstep(-0.4, 0.8, ndotl);
+            vec3 atmoRim = vec3(0.22, 0.68, 1.0) * fresnel * (0.25 + 0.85 * sunSide);
+
+            vec3 finalCol = dayCol * dayMix + nightCol * nightMix + atmoRim;
+            gl_FragColor = vec4(finalCol, 1.0);
+          }
+        `
+      });
+
+      earthMesh = new THREE.Mesh(new THREE.SphereGeometry(1.48, 64, 64), earthMat);
+      earthTiltPivot.add(earthMesh);
+
+      // 獨立自轉雲層
+      earthCloudsMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(1.515, 64, 64),
+        new THREE.MeshStandardMaterial({
+          map: earthTex.cloudTex,
+          transparent: true,
+          opacity: 0.72,
+          depthWrite: false,
+          roughness: 0.9
+        })
+      );
+      earthTiltPivot.add(earthCloudsMesh);
+
+      // 外層大氣光暈罩
+      earthAtmoMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(1.58, 48, 48),
+        new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.11,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false
+        })
+      );
+      earthTiltPivot.add(earthAtmoMesh);
+
+      // 赤道全息環與 8 等分月相刻度標記
+      const orbitRadius = 5.4;
+      const orbitPts = [];
+      for (let i = 0; i <= 160; i++) {
+        const ang = (i / 160) * Math.PI * 2;
+        orbitPts.push(new THREE.Vector3(Math.cos(ang) * orbitRadius, 0, Math.sin(ang) * orbitRadius));
+      }
+      orbitalGroup.add(new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(orbitPts),
+        new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.55 })
+      ));
+
+      for (let k = 0; k < 8; k++) {
+        const ang = (k / 8) * Math.PI * 2;
+        const tickGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(Math.cos(ang) * (orbitRadius - 0.16), 0, Math.sin(ang) * (orbitRadius - 0.16)),
+          new THREE.Vector3(Math.cos(ang) * (orbitRadius + 0.16), 0, Math.sin(ang) * (orbitRadius + 0.16))
+        ]);
+        orbitalGroup.add(new THREE.Line(
+          tickGeo,
+          new THREE.LineBasicMaterial({ color: k % 2 === 0 ? 0xfbbf24 : 0x00f0ff, transparent: true, opacity: 0.75 })
+        ));
+      }
+
+      // 3. 月球：月海、高地與撞擊坑著色器（強化衝日效應與明暗界線對比）
+      const moonTex = createMoonTextures();
+      moonShaderUniforms = {
+        uMoonMap: { value: moonTex.mapTex },
+        uBumpMap: { value: moonTex.bumpTex },
+        uSunDir: { value: new THREE.Vector3(-1, 0, 0).normalize() }
+      };
+
+      const moonShaderMat = new THREE.ShaderMaterial({
+        uniforms: moonShaderUniforms,
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vWorldNormal;
+          varying vec3 vWorldPos;
+          void main() {
+            vUv = uv;
+            vec4 worldPos = modelMatrix * vec4(position, 1.0);
+            vWorldPos = worldPos.xyz;
+            vWorldNormal = normalize(mat3(modelMatrix) * normal);
+            gl_Position = projectionMatrix * viewMatrix * worldPos;
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uMoonMap;
+          uniform sampler2D uBumpMap;
+          uniform vec3 uSunDir;
+          varying vec2 vUv;
+          varying vec3 vWorldNormal;
+          varying vec3 vWorldPos;
+
+          void main() {
+            float hC = texture2D(uBumpMap, vUv).r;
+            float hU = texture2D(uBumpMap, vUv + vec2(0.003, 0.0)).r;
+            float hV = texture2D(uBumpMap, vUv + vec2(0.0, 0.006)).r;
+            vec3 relief = normalize(vec3((hC - hU) * 3.2, (hC - hV) * 3.2, 1.0));
+
+            vec3 N = normalize(vWorldNormal + relief * 0.22);
+            vec3 L = normalize(uSunDir);
+            vec3 V = normalize(cameraPosition - vWorldPos);
+
+            float diff = max(dot(N, L), 0.0);
+            float alignSunView = max(dot(L, V), 0.0);
+            float oppositionBoost = 1.0 + pow(alignSunView, 4.0) * 0.22;
+
+            // 極微弱地球反照（Earthshine）使暗面仍可辨識輪廓
+            float earthshine = 0.045;
+            vec3 baseTex = texture2D(uMoonMap, vUv).rgb;
+            vec3 col = baseTex * (earthshine + pow(diff, 0.88) * 1.32 * oppositionBoost);
+
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `
+      });
+
+      moonMeshOrbital = new THREE.Mesh(new THREE.SphereGeometry(0.62, 64, 64), moonShaderMat);
+      orbitalGroup.add(moonMeshOrbital);
+
+      // 4. 地平線天球視角：地平線網格、天頂弧線、高精細月球與動態夜空星場
+      const gridHelper = new THREE.PolarGridHelper(9, 12, 4, 64, 0x00f0ff, 0x1e293b);
+      horizonGroup.add(gridHelper);
+
+      const hRing = new THREE.Mesh(
+        new THREE.RingGeometry(8.92, 9.02, 96),
+        new THREE.MeshBasicMaterial({ color: 0x00f0ff, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
+      );
+      hRing.rotation.x = -Math.PI / 2;
+      horizonGroup.add(hRing);
+
+      // 子午線全息弧線
+      const meridianPts = [];
+      for (let i = 0; i <= 64; i++) {
+        const ang = (i / 64) * Math.PI;
+        meridianPts.push(new THREE.Vector3(0, Math.sin(ang) * 9, Math.cos(ang) * 9));
+      }
+      horizonGroup.add(new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(meridianPts),
+        new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.25 })
+      ));
+
+      horizonDome = new THREE.Mesh(
+        new THREE.SphereGeometry(36, 48, 32),
+        new THREE.MeshBasicMaterial({ color: 0x030712, side: THREE.BackSide })
+      );
+      horizonGroup.add(horizonDome);
+
+      const hStarGeo = new THREE.BufferGeometry();
+      const hStarPos = [];
+      for (let i = 0; i < 850; i++) {
+        const r = 24;
+        const t = Math.random() * Math.PI * 2;
+        const p = Math.random() * (Math.PI * 0.48);
+        hStarPos.push(r * Math.sin(p) * Math.cos(t), r * Math.cos(p), r * Math.sin(p) * Math.sin(t));
+      }
+      hStarGeo.setAttribute('position', new THREE.Float32BufferAttribute(hStarPos, 3));
+      starFieldHorizon = new THREE.Points(hStarGeo, new THREE.PointsMaterial({ color: 0xe0f2fe, size: 0.25, transparent: true, opacity: 0.9 }));
+      horizonGroup.add(starFieldHorizon);
+
+      moonMeshHorizon = new THREE.Mesh(new THREE.SphereGeometry(0.82, 64, 64), moonShaderMat);
+      horizonGroup.add(moonMeshHorizon);
+
+      moonGlowHorizon = new THREE.Mesh(
+        new THREE.SphereGeometry(1.65, 32, 32),
+        new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      moonMeshHorizon.add(moonGlowHorizon);
+
+      scene.add(new THREE.AmbientLight(0x1e293b, 0.55));
+      const sunLight = new THREE.DirectionalLight(0xfffbeb, 2.3);
+      sunLight.position.set(-20, 2, 0);
+      scene.add(sunLight);
+
+      setupCameraControls(container);
+      window.addEventListener('resize', onWindowResize);
+    }
+
+    function updateCameraPosition() {
+      const clampedPhi = Math.max(0.15, Math.min(Math.PI - 0.15, camPhi));
+      camera.position.set(
+        camTarget.x + camRadius * Math.sin(clampedPhi) * Math.cos(camTheta),
+        camTarget.y + camRadius * Math.cos(clampedPhi),
+        camTarget.z + camRadius * Math.sin(clampedPhi) * Math.sin(camTheta)
+      );
+      camera.lookAt(camTarget);
+    }
+
+    function setupCameraControls(container) {
+      container.addEventListener('mousedown', (e) => {
+        isDragging = true;
+        prevPointer = { x: e.clientX, y: e.clientY };
+      });
+      window.addEventListener('mouseup', () => { isDragging = false; });
+      window.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        camTheta -= (e.clientX - prevPointer.x) * 0.008;
+        camPhi -= (e.clientY - prevPointer.y) * 0.008;
+        prevPointer = { x: e.clientX, y: e.clientY };
+        updateCameraPosition();
+      });
+      container.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        camRadius = Math.max(5, Math.min(28, camRadius + e.deltaY * 0.01));
+        updateCameraPosition();
+      }, { passive: false });
+      container.addEventListener('touchstart', (e) => {
+        if (e.touches.length === 1) {
+          isDragging = true;
+          prevPointer = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        }
+      }, { passive: true });
+      container.addEventListener('touchmove', (e) => {
+        if (!isDragging || e.touches.length !== 1) return;
+        camTheta -= (e.touches[0].clientX - prevPointer.x) * 0.009;
+        camPhi -= (e.touches[0].clientY - prevPointer.y) * 0.009;
+        prevPointer = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        updateCameraPosition();
+      }, { passive: true });
+      container.addEventListener('touchend', () => { isDragging = false; });
+    }
+
+    function onWindowResize() {
+      const container = document.getElementById('canvas-container');
+      if (!container || !renderer || !camera) return;
+      const w = container.clientWidth || 600;
+      const h = container.clientHeight || 420;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+
+    function resetCameraView() {
+      camTarget.set(0, state.viewMode === 'horizon' ? 1.5 : 0, 0);
+      camTheta = state.viewMode === 'horizon' ? 1.57 : 0.65;
+      camPhi = state.viewMode === 'horizon' ? 1.25 : 1.05;
+      camRadius = state.viewMode === 'horizon' ? 13.5 : 15;
+      updateCameraPosition();
+    }
+
+    function focusMoonView() {
+      camTarget.copy(state.viewMode === 'orbital' ? moonMeshOrbital.position : moonMeshHorizon.position);
+      camRadius = 4.3;
+      updateCameraPosition();
+    }
+
+    function switch3DView(mode) {
+      state.viewMode = mode;
+      const btnOrb = document.getElementById('btn-view-orbital');
+      const btnHor = document.getElementById('btn-view-horizon');
+      const hintEl = document.getElementById('view-hud-hint');
+      const pillEl = document.getElementById('horizon-status-pill');
+
+      if (mode === 'orbital') {
+        orbitalGroup.visible = true;
+        horizonGroup.visible = false;
+        pillEl.classList.add('hidden');
+        btnOrb.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold transition-all bg-cyan-400 text-slate-950 shadow-[0_0_12px_rgba(0,240,255,0.4)] flex items-center gap-1.5';
+        btnHor.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold transition-all text-slate-300 hover:text-cyan-200 flex items-center gap-1.5';
+        hintEl.innerHTML = '<span class="text-cyan-300 font-semibold font-mono-hud">ORBITAL HUD //</span> 拖曳旋轉 360° 觀察平行太陽光下，月球公轉造成的亮面幾何變化。';
+      } else {
+        orbitalGroup.visible = false;
+        horizonGroup.visible = true;
+        pillEl.classList.remove('hidden');
+        btnHor.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold transition-all bg-cyan-400 text-slate-950 shadow-[0_0_12px_rgba(0,240,255,0.4)] flex items-center gap-1.5';
+        btnOrb.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold transition-all text-slate-300 hover:text-cyan-200 flex items-center gap-1.5';
+        hintEl.innerHTML = '<span class="text-cyan-300 font-semibold font-mono-hud">HORIZON HUD //</span> 水平面代表地平線，觀測月球仰角、光暈擴散與背景星點可見度。';
+      }
+      resetCameraView();
+    }
+
+    function update3DScene(curStep, phaseInfo) {
+      if (!scene) return;
+
+      const orbitRadius = 5.4;
+      const angleFromSun = Math.PI - phaseInfo.phaseAngleRad;
+      const moonX = Math.cos(angleFromSun) * orbitRadius;
+      const moonZ = Math.sin(angleFromSun) * orbitRadius;
+      moonMeshOrbital.position.set(moonX, 0, moonZ);
+      moonMeshOrbital.rotation.y = -angleFromSun;
+
+      // 更新太陽光照向量線指向地月系統重心
+      if (solarBeamLine) {
+        const positions = solarBeamLine.geometry.attributes.position.array;
+        positions[3] = moonX * 0.5;
+        positions[4] = 0;
+        positions[5] = moonZ * 0.5;
+        solarBeamLine.geometry.attributes.position.needsUpdate = true;
+      }
+
+      const altRad = (curStep.moonAlt * Math.PI) / 180;
+      const azRad = ((curStep.moonAzimuth - 90) * Math.PI) / 180;
+      const skyR = 8.2;
+      moonMeshHorizon.position.set(
+        Math.cos(altRad) * Math.cos(azRad) * skyR,
+        Math.sin(altRad) * skyR,
+        Math.cos(altRad) * Math.sin(azRad) * skyR
+      );
+
+      const pillEl = document.getElementById('horizon-status-pill');
+      if (curStep.moonAlt < 0) {
+        pillEl.textContent = `BELOW HORIZON (${curStep.moonAlt}°) ・ 無月光干擾`;
+        pillEl.className = 'block absolute top-14 left-1/2 -translate-x-1/2 z-10 pointer-events-none px-3.5 py-1 rounded-full text-xs font-mono-hud bg-emerald-950/90 border border-emerald-400/50 text-emerald-200 backdrop-blur-md whitespace-nowrap';
+      } else {
+        pillEl.textContent = `ALT +${curStep.moonAlt}° ・ AZ ${curStep.moonAzimuth}° ・ INTERFERENCE ${curStep.moonInterference}%`;
+        pillEl.className = 'block absolute top-14 left-1/2 -translate-x-1/2 z-10 pointer-events-none px-3.5 py-1 rounded-full text-xs font-mono-hud bg-[#030712]/90 border border-cyan-400/45 text-cyan-200 backdrop-blur-md whitespace-nowrap';
+      }
+
+      const ratio = curStep.moonInterference / 100;
+      moonGlowHorizon.scale.setScalar(0.85 + ratio * 1.5);
+      moonGlowHorizon.material.opacity = curStep.moonAlt > 0 ? Math.max(0.06, ratio * 0.45) : 0;
+
+      const bgR = Math.round(3 + ratio * 22 + (!curStep.isAstronomicalDark ? 12 : 0));
+      const bgG = Math.round(7 + ratio * 32 + (!curStep.isAstronomicalDark ? 14 : 0));
+      const bgB = Math.round(18 + ratio * 56 + (!curStep.isAstronomicalDark ? 24 : 0));
+      scene.background.setRGB(bgR / 255, bgG / 255, bgB / 255);
+      if (horizonDome) {
+        horizonDome.material.color.setRGB(bgR / 255, bgG / 255, bgB / 255);
+      }
+
+      if (starFieldHorizon) {
+        starFieldHorizon.material.opacity = Math.max(0.12, 0.92 - ratio * 0.72 - (!curStep.isAstronomicalDark ? 0.35 : 0));
+      }
+    }
+
+    function draw2DMoonDisc(phaseInfo) {
+      const canvas = document.getElementById('moon-disc-canvas');
+      const ctx = canvas.getContext('2d');
+      const r = canvas.width / 2 - 2;
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#070f21';
+      ctx.fill();
+
+      const k = Math.cos(phaseInfo.phaseAngleRad);
+      const isWaxing = phaseInfo.age <= SYNODIC_MONTH / 2;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.beginPath();
+      if (isWaxing) {
+        ctx.arc(cx, cy, r, -Math.PI / 2, Math.PI / 2, false);
+        ctx.ellipse(cx, cy, Math.abs(k) * r, r, 0, Math.PI / 2, -Math.PI / 2, k > 0);
+      } else {
+        ctx.arc(cx, cy, r, Math.PI / 2, -Math.PI / 2, false);
+        ctx.ellipse(cx, cy, Math.abs(k) * r, r, 0, -Math.PI / 2, Math.PI / 2, k > 0);
+      }
+      ctx.closePath();
+
+      const grad = ctx.createRadialGradient(cx - 3, cy - 3, 2, cx, cy, r);
+      grad.addColorStop(0, '#fef9c3');
+      grad.addColorStop(1, '#f59e0b');
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+
+    // Chart.js 夜間曲線與最佳窗口高亮
+    let nightChart = null;
+    let optimalWindowRange = { startIndex: -1, endIndex: -1 };
+
+    const optimalWindowHighlight = {
+      id: 'optimalWindowHighlight',
+      beforeDatasetsDraw(chart) {
+        const { startIndex, endIndex } = optimalWindowRange;
+        if (startIndex < 0 || endIndex < startIndex) return;
+
+        const xScale = chart.scales.x;
+        const yScale = chart.scales.y;
+        const ctx = chart.ctx;
+        const xStart = xScale.getPixelForValue(startIndex);
+        const xEnd = xScale.getPixelForValue(endIndex);
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+        ctx.fillRect(xStart, yScale.top, Math.max(2, xEnd - xStart), yScale.bottom - yScale.top);
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.5)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xStart, yScale.top);
+        ctx.lineTo(xStart, yScale.bottom);
+        ctx.moveTo(xEnd, yScale.top);
+        ctx.lineTo(xEnd, yScale.bottom);
+        ctx.stroke();
+        ctx.restore();
+      }
+    };
+
+    function initChart() {
+      const ctx = document.getElementById('nightChart').getContext('2d');
+      nightChart = new Chart(ctx, {
+        type: 'line',
+        plugins: [optimalWindowHighlight],
+        data: {
+          labels: [],
+          datasets: [
+            {
+              label: 'AI 觀星指數',
+              yAxisID: 'y',
+              data: [],
+              borderColor: '#00f0ff',
+              backgroundColor: 'rgba(0, 240, 255, 0.14)',
+              borderWidth: 2.5,
+              fill: true,
+              tension: 0.35,
+              pointRadius: 0,
+              pointHoverRadius: 5
+            },
+            {
+              label: '天空增亮 (+mag)',
+              yAxisID: 'y1',
+              data: [],
+              borderColor: '#fbbf24',
+              backgroundColor: 'rgba(251, 191, 36, 0.1)',
+              borderWidth: 2,
+              borderDash: [4, 3],
+              fill: true,
+              tension: 0.35,
+              pointRadius: 0,
+              pointHoverRadius: 5
+            },
+            {
+              label: '月球高度 (°)',
+              yAxisID: 'y',
+              data: [],
+              borderColor: '#a855f7',
+              borderWidth: 1.5,
+              borderDash: [2, 2],
+              fill: false,
+              tension: 0.35,
+              pointRadius: 0,
+              pointHoverRadius: 4
+            },
+            {
+              label: '目前時間',
+              yAxisID: 'y',
+              data: [],
+              borderColor: '#fb7185',
+              backgroundColor: '#fb7185',
+              pointRadius: 6,
+              pointHoverRadius: 7,
+              showLine: false
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          onClick: (e, elements) => {
+            if (elements && elements.length > 0) {
+              state.timeStepIndex = elements[0].index;
+              document.getElementById('slider-time').value = state.timeStepIndex;
+              refreshAllUI();
+            }
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: 'rgba(3, 7, 18, 0.95)',
+              titleColor: '#00f0ff',
+              bodyColor: '#e2e8f0',
+              borderColor: 'rgba(0, 240, 255, 0.4)',
+              borderWidth: 1,
+              padding: 10
+            }
+          },
+          scales: {
+            x: {
+              grid: { color: 'rgba(0, 240, 255, 0.06)' },
+              ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 }, maxTicksLimit: 9 }
+            },
+            y: {
+              type: 'linear',
+              position: 'left',
+              min: 0,
+              max: 100,
+              grid: { color: 'rgba(0, 240, 255, 0.06)' },
+              ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 }, stepSize: 25 }
+            },
+            y1: {
+              type: 'linear',
+              position: 'right',
+              min: 0,
+              max: 4,
+              grid: { drawOnChartArea: false },
+              ticks: {
+                color: '#fbbf24',
+                font: { family: 'JetBrains Mono', size: 10 },
+                callback: (v) => `+${v}m`
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function updateChart(series, currentStepIndex, bestWindow) {
+      if (!nightChart) return;
+      optimalWindowRange = bestWindow
+        ? { startIndex: bestWindow.startIndex, endIndex: bestWindow.endIndex }
+        : { startIndex: -1, endIndex: -1 };
+
+      nightChart.data.labels = series.map(d => d.time);
+      nightChart.data.datasets[0].data = series.map(d => d.stargazingScore);
+      nightChart.data.datasets[1].data = series.map(d => d.deltaMag);
+      nightChart.data.datasets[2].data = series.map(d => Math.max(0, d.moonAlt));
+
+      const marker = new Array(series.length).fill(null);
+      marker[currentStepIndex] = series[currentStepIndex].stargazingScore;
+      nightChart.data.datasets[3].data = marker;
+
+      nightChart.update('none');
+    }
+
+    // 介面同步與白話解說
+    function refreshAllUI() {
+      const phaseInfo = getMoonPhaseInfo(state.lunarAge);
+      const nightData = simulateWholeNight();
+      const cur = nightData.series[state.timeStepIndex];
+
+      document.getElementById('hud-time-readout').textContent = cur.time;
+      const twBadge = document.getElementById('hud-twilight-badge');
+      if (cur.isAstronomicalDark) {
+        twBadge.textContent = '天文全黑 (暮光已結束)';
+        twBadge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/35';
+      } else {
+        twBadge.textContent = '尚有暮光 (尚未全黑)';
+        twBadge.className = 'text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/35';
+      }
+
+      document.getElementById('hud-lunar-age').textContent = `AGE ${phaseInfo.age.toFixed(1)}d`;
+      document.getElementById('val-age-slider').textContent = `${phaseInfo.age.toFixed(1)}d`;
+      document.getElementById('val-max-alt').textContent = `${state.maxAltitude}°`;
+      document.getElementById('hud-phase-name').textContent = phaseInfo.name;
+      document.getElementById('hud-illumination').textContent = `${phaseInfo.illuminationPercent}% ILLUM`;
+
+      const sign = cur.moonAlt > 0 ? '+' : '';
+      document.getElementById('metric-altitude').textContent = `${sign}${cur.moonAlt}°`;
+      document.getElementById('metric-altitude-sub').textContent =
+        cur.moonAlt < 0 ? '白話：月亮在地平線下，看不到' : `方位 ${cur.moonAzimuth}° ・ ${cur.moonAlt < 20 ? '低空' : '高掛空中'}`;
+
+      document.getElementById('metric-brightness').textContent = `+${cur.deltaMag} mag`;
+      const brightSub = document.getElementById('metric-brightness-sub');
+      if (cur.moonInterference < 15) {
+        brightSub.textContent = '白話：月光微弱，幾乎不蓋星光';
+        brightSub.className = 'text-[11px] text-emerald-300 mt-0.5';
+      } else if (cur.moonInterference < 45) {
+        brightSub.textContent = '白話：中度月光，暗星略受影響';
+        brightSub.className = 'text-[11px] text-cyan-300 mt-0.5';
+      } else {
+        brightSub.textContent = '白話：月光很亮，會淡化微弱星光';
+        brightSub.className = 'text-[11px] text-amber-300 mt-0.5';
+      }
+
+      document.getElementById('metric-duration').textContent = `${nightData.suitableHours} hrs`;
+
+      const scoreEl = document.getElementById('metric-score');
+      const scorePlainEl = document.getElementById('metric-score-plain');
+      scoreEl.textContent = `${cur.stargazingScore} / 100`;
+      if (cur.stargazingScore >= 75) {
+        scoreEl.className = 'text-xl font-bold font-mono-hud text-emerald-300 mt-1';
+        scorePlainEl.textContent = '白話：非常適合看星星';
+      } else if (cur.stargazingScore >= 50) {
+        scoreEl.className = 'text-xl font-bold font-mono-hud text-cyan-300 mt-1';
+        scorePlainEl.textContent = '白話：尚可觀星，注意月光方位';
+      } else {
+        scoreEl.className = 'text-xl font-bold font-mono-hud text-amber-300 mt-1';
+        scorePlainEl.textContent = '白話：月光或暮光偏強，較難看暗星';
+      }
+
+      const targetNames = { milkyway: '銀河/深空', meteor: '流星雨', planet: '行星/月亮' };
+      const tName = targetNames[state.targetType];
+      const calloutEl = document.getElementById('plain-callout');
+      const pillEl = document.getElementById('callout-pill');
+      const winEl = document.getElementById('ai-best-window');
+      const avgEl = document.getElementById('ai-window-avg');
+      const textEl = document.getElementById('ai-analysis-text');
+
+      if (nightData.bestWindow) {
+        const bw = nightData.bestWindow;
+        winEl.textContent = `${bw.startTime} – ${bw.endTime}`;
+        winEl.className = 'text-lg font-bold font-mono-hud text-emerald-300 mt-0.5';
+        avgEl.innerHTML = `${bw.avgScore} <span class="text-xs text-slate-400">/ 100</span>`;
+        calloutEl.textContent = `今晚 ${bw.startTime} 至 ${bw.endTime} 最適合觀測${tName}（連續 ${bw.durationHours} 小時高分窗口）。`;
+        pillEl.textContent = `OPTIMAL ${bw.startTime}–${bw.endTime}`;
+        pillEl.className = 'self-start sm:self-center text-xs font-mono-hud font-semibold px-3 py-1 rounded-full bg-emerald-400/15 text-emerald-300 border border-emerald-400/40 shrink-0';
+        textEl.textContent = `目前月相為${phaseInfo.name}（亮面 ${phaseInfo.illuminationPercent}%）。AI 已排除尚未全黑的暮光時段與月光干擾較高的區間，建議於 ${bw.startTime} – ${bw.endTime} 進行${tName}觀測。`;
+      } else {
+        winEl.textContent = '月光干擾較高';
+        winEl.className = 'text-base font-bold font-mono-hud text-amber-300 mt-0.5';
+        avgEl.innerHTML = `-- <span class="text-xs text-slate-400">/ 100</span>`;
+        calloutEl.textContent = `今晚為${phaseInfo.name}（亮面 ${phaseInfo.illuminationPercent}%），月光較亮，建議改看明亮行星或賞月。`;
+        pillEl.textContent = 'BRIGHT MOON MODE';
+        pillEl.className = 'self-start sm:self-center text-xs font-mono-hud font-semibold px-3 py-1 rounded-full bg-amber-400/15 text-amber-300 border border-amber-400/40 shrink-0';
+        textEl.textContent = `滿月或高仰角凸月會大幅拉高夜空背景亮度，暗弱天體對比度下降；建議改為觀測木星、土星或月球表面細節。`;
+      }
+
+      draw2DMoonDisc(phaseInfo);
+      update3DScene(cur, phaseInfo);
+      updateChart(nightData.series, state.timeStepIndex, nightData.bestWindow);
+    }
+
+    function setObservationTarget(target) {
+      state.targetType = target;
+      ['milkyway', 'meteor', 'planet'].forEach((k) => {
+        const btn = document.getElementById(`target-${k}`);
+        if (k === target) {
+          btn.className = 'px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all bg-cyan-400 text-slate-950 shadow-[0_0_12px_rgba(0,240,255,0.45)]';
+        } else {
+          btn.className = 'px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all text-slate-300 hover:text-cyan-200';
+        }
+      });
+      refreshAllUI();
+    }
+
+    function setLunarAgePreset(age) {
+      state.lunarAge = age;
+      document.getElementById('slider-lunar-age').value = age;
+      refreshAllUI();
+    }
+
+    function togglePlayNight() {
+      const icon = document.getElementById('play-icon');
+      const label = document.getElementById('play-text');
+      if (state.isPlayingNight) {
+        state.isPlayingNight = false;
+        clearInterval(state.playTimerId);
+        state.playTimerId = null;
+        icon.className = 'fa-solid fa-play';
+        label.textContent = 'AUTO SIM';
+      } else {
+        state.isPlayingNight = true;
+        icon.className = 'fa-solid fa-pause';
+        label.textContent = 'PAUSE';
+        state.playTimerId = setInterval(() => {
+          state.timeStepIndex = (state.timeStepIndex + 1) % 49;
+          document.getElementById('slider-time').value = state.timeStepIndex;
+          refreshAllUI();
+        }, 300);
+      }
+    }
+
+    function openPhysicsModal() {
+      const m = document.getElementById('physics-modal');
+      m.classList.remove('hidden');
+      m.classList.add('flex');
+    }
+
+    function closePhysicsModal() {
+      const m = document.getElementById('physics-modal');
+      m.classList.add('hidden');
+      m.classList.remove('flex');
+    }
+
+    function bindEvents() {
+      document.getElementById('slider-time').addEventListener('input', (e) => {
+        state.timeStepIndex = parseInt(e.target.value, 10);
+        refreshAllUI();
+      });
+
+      document.getElementById('slider-lunar-age').addEventListener('input', (e) => {
+        state.lunarAge = parseFloat(e.target.value);
+        refreshAllUI();
+      });
+
+      document.getElementById('slider-max-alt').addEventListener('input', (e) => {
+        state.maxAltitude = parseInt(e.target.value, 10);
+        refreshAllUI();
+      });
+
+      document.getElementById('obs-date').addEventListener('change', (e) => {
+        state.dateStr = e.target.value;
+        const parts = state.dateStr.split('-').map(Number);
+        if (parts.length === 3 && !parts.some(isNaN)) {
+          const seed = (parts[0] * 31 + parts[1] * 13 + parts[2]) % 100;
+          state.lunarAge = +(((seed / 100) * SYNODIC_MONTH) % SYNODIC_MONTH).toFixed(1);
+          document.getElementById('slider-lunar-age').value = state.lunarAge;
+        }
+        refreshAllUI();
+      });
+    }
+
+    function animateLoop() {
+      requestAnimationFrame(animateLoop);
+      const nowSec = performance.now() * 0.001;
+      if (sunShaderUniforms) sunShaderUniforms.uTime.value = nowSec;
+      if (sunCoronaInner) sunCoronaInner.rotation.z = nowSec * 0.18;
+      if (sunCoronaOuter) sunCoronaOuter.rotation.z = -nowSec * 0.11;
+      if (earthMesh) earthMesh.rotation.y += 0.0022;
+      if (earthCloudsMesh) earthCloudsMesh.rotation.y += 0.0031;
+      if (renderer && scene && camera) renderer.render(scene, camera);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      init3DScene();
+      initChart();
+      bindEvents();
+      refreshAllUI();
+      animateLoop();
+    });
+  </script>
+</body>
+</html>
